@@ -30,7 +30,7 @@ env:
 
 jobs:
   bauen:
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 300
     steps:
       - name: Repo auschecken (enthaelt wop-schluessel.patch)
