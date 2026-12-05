@@ -1,0 +1,118 @@
+name: Mac-Export-Vorlage (Godot 4.7.2, verschluesselt)
+
+# Baut die macOS-Export-Vorlage (universal: arm64 + x86_64) aus der offiziellen Godot-4.7.2-Quelle mit dem
+# Schluessel-Patch. Nur manueller Start durch den Inhaber (workflow_dispatch).
+#
+# Oeffentliches Repo (Actions-Minuten frei), deshalb:
+# - Der PCK-Schluessel kommt nur aus dem Secret SCRIPT_AES256_ENCRYPTION_KEY und erscheint nie im Log.
+# - Die fertige Vorlage enthaelt den (maskierten) Schluessel. Sie wird vor dem Hochladen mit dem Secret
+#   ARTEFAKT_PASSWORT verschluesselt (AES-256, PBKDF2); hochgeladen wird nur macos.zip.enc. Die Klartext-Datei
+#   verlaesst den Runner nie.
+# - Kein Build-Cache (actions/cache waere fuer Workflows aus Forks lesbar und enthielte Objektdateien mit dem
+#   maskierten Schluessel). Jeder Lauf baut kalt.
+#
+# Entschluesseln lokal: openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in macos.zip.enc -out macos.zip -pass file:<datei>
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: "4.7.2-stable"
+  QUELL_URL: "https://github.com/godotengine/godot/releases/download/4.7.2-stable/godot-4.7.2-stable.tar.xz"
+  # SHA-512 des offiziellen Quellpakets (geprueft gegen SHA512-SUMS.txt des Releases)
+  QUELL_SHA512: "15e23f8423003f5d32da07c34a8651e43af23b050cc0dea2d4fba6944ca445d079edb52b66fdf82b6d5739bba1fe707b9e27b8836b19f09f64f313966160f8fc"
+  # produktiv, ohne LTO (kuerzere Linkzeit), ohne AccessKit (kein Screenreader-Treiber noetig).
+  # Vulkan ueber MoltenVK (Intel-Macs, dort kein Metal) und ANGLE wie bei den offiziellen Vorlagen.
+  SCONSFLAGS: "production=yes lto=none accesskit=no"
+
+jobs:
+  bauen:
+    runs-on: macos-14
+    timeout-minutes: 300
+    steps:
+      - name: Repo auschecken (enthaelt wop-schluessel.patch)
+        uses: actions/checkout@v4
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: SCons installieren
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "scons==4.11.1"
+
+      - name: Quelle laden und SHA-512 pruefen
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 "$QUELL_URL" -o godot-src.tar.xz
+          echo "$QUELL_SHA512  godot-src.tar.xz" | shasum -a 512 -c -
+          mkdir -p godot
+          tar -xJf godot-src.tar.xz -C godot --strip-components=1
+
+      - name: Schluessel-Patch anwenden
+        run: |
+          set -euo pipefail
+          patch -p1 -d godot < wop-schluessel.patch
+
+      - name: Vulkan-SDK (MoltenVK) und ANGLE installieren (offizielle Godot-Skripte)
+        working-directory: godot
+        run: |
+          set -euo pipefail
+          command -v jq >/dev/null || brew install jq
+          sh misc/scripts/install_vulkan_sdk_macos.sh
+          python misc/scripts/install_angle.py
+
+      - name: Vorlage arm64 bauen
+        working-directory: godot
+        env:
+          SCRIPT_AES256_ENCRYPTION_KEY: ${{ secrets.SCRIPT_AES256_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SCRIPT_AES256_ENCRYPTION_KEY" || { echo "Secret SCRIPT_AES256_ENCRYPTION_KEY fehlt"; exit 1; }
+          scons platform=macos target=template_release arch=arm64 $SCONSFLAGS
+
+      - name: Vorlage x86_64 bauen
+        working-directory: godot
+        env:
+          SCRIPT_AES256_ENCRYPTION_KEY: ${{ secrets.SCRIPT_AES256_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          scons platform=macos target=template_release arch=x86_64 $SCONSFLAGS
+
+      - name: Universal-Binary und macos.zip (wie offizielle Vorlage), verschluesseln
+        working-directory: godot
+        env:
+          ARTEFAKT_PASSWORT: ${{ secrets.ARTEFAKT_PASSWORT }}
+        run: |
+          set -euo pipefail
+          test -n "$ARTEFAKT_PASSWORT" || { echo "Secret ARTEFAKT_PASSWORT fehlt"; exit 1; }
+          lipo -create \
+            bin/godot.macos.template_release.arm64 \
+            bin/godot.macos.template_release.x86_64 \
+            -output godot_macos_release.universal
+          lipo -info godot_macos_release.universal
+          cp -R misc/dist/macos_template.app macos_template.app
+          mkdir -p macos_template.app/Contents/MacOS
+          cp godot_macos_release.universal macos_template.app/Contents/MacOS/godot_macos_release.universal
+          chmod +x macos_template.app/Contents/MacOS/godot_macos_release.universal
+          rm -f macos.zip macos.zip.enc
+          zip -q -r -9 macos.zip macos_template.app
+          echo "macos.zip SHA-256 (vor dem Verschluesseln):"
+          shasum -a 256 macos.zip
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in macos.zip -out macos.zip.enc -pass env:ARTEFAKT_PASSWORT
+          rm -f macos.zip godot_macos_release.universal
+          rm -rf macos_template.app bin
+          echo "macos.zip.enc SHA-256:"
+          shasum -a 256 macos.zip.enc
+
+      - name: Verschluesseltes Artefakt hochladen (1 Tag)
+        uses: actions/upload-artifact@v4
+        with:
+          name: wop-macos-vorlage-verschluesselt
+          path: godot/macos.zip.enc
+          retention-days: 1

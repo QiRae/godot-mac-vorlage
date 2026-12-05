@@ -1,0 +1,61 @@
+--- a/core/core_builders.py	2026-08-17 03:18:38.000000000 +0200
++++ b/core/core_builders.py	2026-12-05 23:36:53.233423200 +0100
+@@ -60,14 +60,56 @@
+         )
+         raise
+ 
++    # WoP-Schluesselverschleierung:
++    # Der AES-256-Schluessel wird NICHT im Klartext als zusammenhaengende 32 Byte
++    # in die Binaerdatei geschrieben (oeffentliche Werkzeuge suchen genau danach und
++    # vergleichen gegen den Schluessel offizieller Vorlagen). Gespeichert werden nur
++    # die maskierten Bytes und ein 64-Bit-Startwert; die Maske wird zur Laufzeit aus
++    # dem Startwert per LCG erzeugt und das Array in einem globalen Konstruktor (laeuft
++    # vor main() und damit vor jedem Laden einer PCK) entmaskiert.
++    # Ehrliche Einschaetzung: rein statische Verschleierung. Wer den Binaercode liest
++    # oder zur Laufzeit abgreift (Debugger/Frida-Hook auf file_access_pack.cpp), kommt
++    # weiter an den Schluessel; der Patch vereitelt nur das automatische Auffinden.
++    import secrets
++
++    seed = secrets.randbits(64)
++    MUL = 6364136223846793005
++    INC = 1442695040888963407
++    MASK64 = (1 << 64) - 1
++    masked = bytearray(32)
++    s = seed
++    for i in range(32):
++        s = (s * MUL + INC) & MASK64
++        mask_byte = (s >> 56) & 0xFF
++        masked[i] = buffer[i] ^ mask_byte
++
+     with methods.generated_wrapper(str(target[0])) as file:
+         file.write(
+             f"""\
+ #include <cstdint>
+ 
++// Nur die maskierten Bytes stehen im Binaercode (Schluessel XOR Laufzeit-Maske).
+ uint8_t script_encryption_key[32] = {{
+-{methods.format_buffer(buffer, 1)}
+-}};"""
++{methods.format_buffer(bytes(masked), 1)}
++}};
++
++namespace {{
++// Startwert der Maske, getrennt vom Schluessel; volatile verhindert, dass der
++// Optimierer die Entmaskierung vorab berechnet und den Klartext in .data ablegt.
++volatile uint64_t _wop_key_seed = {seed}ULL;
++
++struct _WopKeyUnmask {{
++\t_WopKeyUnmask() {{
++\t\tuint64_t s = _wop_key_seed;
++\t\tfor (int i = 0; i < 32; i++) {{
++\t\t\ts = s * {MUL}ULL + {INC}ULL;
++\t\t\tscript_encryption_key[i] ^= (uint8_t)(s >> 56);
++\t\t}}
++\t}}
++}};
++// Globaler Konstruktor: entmaskiert vor main(), also vor dem ersten PCK-Zugriff.
++_WopKeyUnmask _wop_key_unmask_instance;
++}} // namespace"""
+         )
+ 
+ 
